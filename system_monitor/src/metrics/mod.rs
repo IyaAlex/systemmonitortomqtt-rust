@@ -1,0 +1,10 @@
+pub mod boot_date;
+pub mod cpu;
+pub mod disk_space;
+pub mod gpu;
+pub mod kernel_version;
+pub mod mdadm;
+pub mod memory;
+pub mod network;
+pub mod smartctl;
+pub mod temperature;

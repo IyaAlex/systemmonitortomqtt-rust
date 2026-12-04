@@ -1,0 +1,14 @@
+[Unit]
+Description=System Metrics to Home Assistant
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/system_monitor
+Restart=on-failure
+RestartSec=10
+PrivateDevices=false
+
+[Install]
+WantedBy=multi-user.target

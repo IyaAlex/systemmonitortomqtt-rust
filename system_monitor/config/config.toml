@@ -1,0 +1,44 @@
+# system_monitor configuration
+# Copy this file to /etc/system_monitor/config.toml or ./config.toml
+
+[mqtt]
+# MQTT broker address (host:port)
+broker = "192.168.1.100:1883"
+# MQTT authentication (leave empty if not needed)
+username = ""
+password = ""
+# Keep-alive interval in seconds
+keep_alive_secs = 30
+
+[discovery]
+# Home Assistant MQTT discovery prefix
+namespace = "homeassistant"
+# Hostname to use for entity IDs (empty = auto-detect)
+hostname = ""
+
+[metrics]
+# Polling interval in seconds
+poll_interval_seconds = 60
+
+[temperature]
+# CPU temperature sensor path (thermal zone or hwmon)
+cpu = "/sys/class/hwmon/hwmon4/temp1_input"
+# Motherboard/system temperature sensor path
+motherboard = "/sys/class/hwmon/hwmon5/temp1_input"
+
+[smartctl]
+# Enable smartctl disk health monitoring
+enabled = true
+# List of block devices to monitor (e.g., ["sda", "nvme0n1"])
+devices = ["sda", "nvme0n1"]
+
+[gpu]
+# Enable NVIDIA GPU metrics collection (requires nvidia-smi)
+enabled = true
+
+[network]
+# Enable IP address and route monitoring
+enabled = true
+# List of network interfaces to monitor (e.g., ["eth0", "wlan0"]).
+# Leave empty to monitor all interfaces.
+interfaces = ["br3"]
