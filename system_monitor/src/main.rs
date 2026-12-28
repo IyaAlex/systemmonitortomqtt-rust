@@ -74,107 +74,7 @@ async fn main() -> anyhow::Result<()> {
         .await
         .context("Failed to connect to MQTT broker")?;
 
-    // Publish auto-discovery payloads
-    info!("Publishing Home Assistant auto-discovery payloads...");
-    let discovery_payloads = build_all_discovery(&config);
-    for (topic, payload) in &discovery_payloads {
-        let payload_str =
-            serde_json::to_string(payload).context("Failed to serialize discovery payload")?;
-        mqtt.publish(topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
-            .await
-            .context("Failed to publish discovery payload")?;
-        info!(
-            "Published discovery: {} -> {}",
-            topic, payload["state_topic"]
-        );
-    }
-
-    // Publish disk space discovery
-    let disk_collection = collect_disk_space_metrics();
-    for (topic, payload) in build_disk_discovery(&config, &hostname, &disk_collection.disks) {
-        let state_topic = payload["state_topic"].as_str().unwrap();
-        let payload_str = serde_json::to_string(&payload)?;
-        mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
-            .await?;
-        info!("Published disk discovery: {} -> {}", topic, state_topic);
-    }
-
-    // Publish smartctl discovery
-    if config.smartctl.enabled && !config.smartctl.devices.is_empty() {
-        for device in &config.smartctl.devices {
-            let state_topic = format!("homeassistant/sensor/{}/disk_health_{}", hostname, device);
-            let (topic, payload) = discovery::build_discovery_payload(
-                &config,
-                &hostname,
-                &format!("disk_health_{}", device),
-                &format!("Disk {} Health", device),
-                &format!("{}_disk_health_{}", hostname, device),
-                &state_topic,
-                "",
-                "",
-                "mdi:harddisk",
-            );
-            let payload_str = serde_json::to_string(&payload)?;
-            mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
-                .await?;
-            info!("Published smartctl discovery: {} -> {}", topic, state_topic);
-        }
-    }
-
-    // Publish mdadm RAID discovery
-    let mdadm_arrays = collect_mdadm_metrics();
-    for (topic, payload) in build_mdadm_discovery(&config, &hostname, &mdadm_arrays) {
-        let state_topic = payload["state_topic"].as_str().unwrap();
-        let payload_str = serde_json::to_string(&payload)?;
-        mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
-            .await?;
-        info!("Published mdadm discovery: {} -> {}", topic, state_topic);
-    }
-
-    // Publish GPU discovery
-    if config.gpu.enabled {
-        let gpu_collection = collect_gpu_metrics();
-        for (topic, payload) in build_gpu_discovery(&config, &hostname, &gpu_collection) {
-            let state_topic = payload["state_topic"].as_str().unwrap();
-            let payload_str = serde_json::to_string(&payload)?;
-            mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
-                .await?;
-            info!("Published GPU discovery: {} -> {}", topic, state_topic);
-        }
-    }
-
-    // Publish IP address discovery
-    if config.network.enabled {
-        let ip_collection = collect_ip_info(&config.network.interfaces);
-        for (topic, payload) in build_network_discovery(&config, &hostname, &ip_collection) {
-            let state_topic = payload["state_topic"].as_str().unwrap();
-            let payload_str = serde_json::to_string(&payload)?;
-            mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
-                .await?;
-            info!("Published IP discovery: {} -> {}", topic, state_topic);
-        }
-    }
-
-    // Publish route discovery
-    let route_collection = collect_route_info(&config.network.interfaces);
-    for (topic, payload) in build_route_discovery(&config, &hostname, &route_collection) {
-        let state_topic = payload["state_topic"].as_str().unwrap();
-        let payload_str = serde_json::to_string(&payload)?;
-        mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
-            .await?;
-        info!("Published route discovery: {} -> {}", topic, state_topic);
-    }
-
-    // Publish kernel version discovery
-    let (topic, payload) = build_kernel_version_discovery(&config, &hostname);
-    let state_topic = payload["state_topic"].as_str().unwrap();
-    let payload_str = serde_json::to_string(&payload)?;
-    mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
-        .await?;
-    info!(
-        "Published kernel version discovery: {} -> {}",
-        topic, state_topic
-    );
+    publish_discovery(&config, &mqtt, &hostname).await?;
 
     // Set up polling interval
     let poll_interval = std::time::Duration::from_secs(config.metrics.poll_interval_seconds);
@@ -200,10 +100,22 @@ async fn main() -> anyhow::Result<()> {
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                if let Err(e) = mqtt.ensure_connected().await {
-                    error!("Failed to ensure MQTT connection: {}", e);
-                } else if let Err(e) = collect_and_publish(&config, &mqtt, &hostname).await {
-                    error!("Error collecting/publishing metrics: {}", e);
+                match mqtt.ensure_connected().await {
+                    Ok(reconnected) => {
+                        if reconnected
+                            && let Err(e) = publish_discovery(&config, &mqtt, &hostname).await
+                        {
+                            error!(
+                                "Failed to republish discovery after MQTT reconnection: {}",
+                                e
+                            );
+                            continue;
+                        }
+                        if let Err(e) = collect_and_publish(&config, &mqtt, &hostname).await {
+                            error!("Error collecting/publishing metrics: {}", e);
+                        }
+                    }
+                    Err(e) => error!("Failed to ensure MQTT connection: {}", e),
                 }
             }
             _ = shutdown_rx.recv() => {
@@ -214,6 +126,108 @@ async fn main() -> anyhow::Result<()> {
     }
 
     info!("Shutdown complete");
+    Ok(())
+}
+
+async fn publish_discovery(
+    config: &Config,
+    mqtt: &MqttClient,
+    hostname: &str,
+) -> anyhow::Result<()> {
+    info!("Publishing Home Assistant auto-discovery payloads...");
+    let discovery_payloads = build_all_discovery(config);
+    for (topic, payload) in &discovery_payloads {
+        let payload_str =
+            serde_json::to_string(payload).context("Failed to serialize discovery payload")?;
+        mqtt.publish(topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
+            .await
+            .context("Failed to publish discovery payload")?;
+        info!(
+            "Published discovery: {} -> {}",
+            topic, payload["state_topic"]
+        );
+    }
+
+    let disk_collection = collect_disk_space_metrics();
+    for (topic, payload) in build_disk_discovery(config, hostname, &disk_collection.disks) {
+        let state_topic = payload["state_topic"].as_str().unwrap();
+        let payload_str = serde_json::to_string(&payload)?;
+        mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
+            .await?;
+        info!("Published disk discovery: {} -> {}", topic, state_topic);
+    }
+
+    if config.smartctl.enabled && !config.smartctl.devices.is_empty() {
+        for device in &config.smartctl.devices {
+            let state_topic = format!("homeassistant/sensor/{}/disk_health_{}", hostname, device);
+            let (topic, payload) = discovery::build_discovery_payload(
+                config,
+                hostname,
+                &format!("disk_health_{}", device),
+                &format!("Disk {} Health", device),
+                &format!("{}_disk_health_{}", hostname, device),
+                &state_topic,
+                "",
+                "",
+                "mdi:harddisk",
+            );
+            let payload_str = serde_json::to_string(&payload)?;
+            mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
+                .await?;
+            info!("Published smartctl discovery: {} -> {}", topic, state_topic);
+        }
+    }
+
+    let mdadm_arrays = collect_mdadm_metrics();
+    for (topic, payload) in build_mdadm_discovery(config, hostname, &mdadm_arrays) {
+        let state_topic = payload["state_topic"].as_str().unwrap();
+        let payload_str = serde_json::to_string(&payload)?;
+        mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
+            .await?;
+        info!("Published mdadm discovery: {} -> {}", topic, state_topic);
+    }
+
+    if config.gpu.enabled {
+        let gpu_collection = collect_gpu_metrics();
+        for (topic, payload) in build_gpu_discovery(config, hostname, &gpu_collection) {
+            let state_topic = payload["state_topic"].as_str().unwrap();
+            let payload_str = serde_json::to_string(&payload)?;
+            mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
+                .await?;
+            info!("Published GPU discovery: {} -> {}", topic, state_topic);
+        }
+    }
+
+    if config.network.enabled {
+        let ip_collection = collect_ip_info(&config.network.interfaces);
+        for (topic, payload) in build_network_discovery(config, hostname, &ip_collection) {
+            let state_topic = payload["state_topic"].as_str().unwrap();
+            let payload_str = serde_json::to_string(&payload)?;
+            mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
+                .await?;
+            info!("Published IP discovery: {} -> {}", topic, state_topic);
+        }
+    }
+
+    let route_collection = collect_route_info(&config.network.interfaces);
+    for (topic, payload) in build_route_discovery(config, hostname, &route_collection) {
+        let state_topic = payload["state_topic"].as_str().unwrap();
+        let payload_str = serde_json::to_string(&payload)?;
+        mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
+            .await?;
+        info!("Published route discovery: {} -> {}", topic, state_topic);
+    }
+
+    let (topic, payload) = build_kernel_version_discovery(config, hostname);
+    let state_topic = payload["state_topic"].as_str().unwrap();
+    let payload_str = serde_json::to_string(&payload)?;
+    mqtt.publish(&topic, payload_str.as_bytes(), rumqttc::QoS::AtLeastOnce)
+        .await?;
+    info!(
+        "Published kernel version discovery: {} -> {}",
+        topic, state_topic
+    );
+
     Ok(())
 }
 

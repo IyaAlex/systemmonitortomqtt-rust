@@ -50,41 +50,38 @@ impl MqttClient {
 
         // Spawn the event loop task for reconnection
         let broker_display2 = broker_display.clone();
-        let client_id2 = client_id.clone();
-        let username2 = username.clone();
-        let password2 = password.clone();
-        let keep_alive2 = keep_alive;
-        let broker_host2 = broker_host.clone();
-        let broker_port2 = broker_port;
-
         tokio::spawn(async move {
             let mut event_loop = event_loop;
             loop {
                 match event_loop.poll().await {
                     Ok(rumqttc::Event::Incoming(rumqttc::Incoming::ConnAck(_))) => {
                         // Connection established — signal to the caller.
-                        let _ = tx.send(true);
+                        tx.send_if_modified(|connected| {
+                            if *connected {
+                                false
+                            } else {
+                                *connected = true;
+                                true
+                            }
+                        });
                     }
                     Ok(rumqttc::Event::Incoming(_)) => {}
                     Ok(rumqttc::Event::Outgoing(_)) => {}
                     Err(e) => {
                         error!("MQTT event loop error: {}", e);
+                        tx.send_if_modified(|connected| {
+                            if *connected {
+                                *connected = false;
+                                true
+                            } else {
+                                false
+                            }
+                        });
                         warn!(
                             "Attempting to reconnect to MQTT broker at {}",
                             broker_display2
                         );
                         tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-
-                        // Reconnect
-                        let mut new_mqttoptions =
-                            MqttOptions::new(&client_id2, &broker_host2, broker_port2);
-                        new_mqttoptions.set_keep_alive(keep_alive2);
-                        new_mqttoptions.set_clean_session(true);
-                        if !username2.is_empty() {
-                            new_mqttoptions.set_credentials(&username2, &password2);
-                        }
-                        let new_event_loop = rumqttc::EventLoop::new(new_mqttoptions, 100);
-                        event_loop = new_event_loop;
                     }
                 }
             }
@@ -92,7 +89,14 @@ impl MqttClient {
 
         // Wait for the broker to send CONNACK before returning,
         // so callers don't publish before the connection is ready.
-        rx.changed().await.ok();
+        loop {
+            if *rx.borrow_and_update() {
+                break;
+            }
+            if rx.changed().await.is_err() {
+                anyhow::bail!("MQTT event loop task exited before connecting");
+            }
+        }
 
         info!("MQTT client connected to {}", broker_display);
         Ok(Self {
@@ -108,29 +112,30 @@ impl MqttClient {
 
     /// Ensure the MQTT client is connected. Waits for the background event loop
     /// (which handles reconnection automatically) to re-establish the connection.
-    pub async fn ensure_connected(&mut self) -> anyhow::Result<()> {
+    pub async fn ensure_connected(&mut self) -> anyhow::Result<bool> {
+        if self.connected.has_changed()? && *self.connected.borrow_and_update() {
+            info!("MQTT client reconnected");
+            return Ok(true);
+        }
         if self.is_connected() {
-            return Ok(());
+            return Ok(false);
         }
         info!("MQTT connection lost, waiting for reconnection...");
-        // The background event loop already handles reconnection automatically.
-        // We just need to wait for the watch channel to signal a new connection.
-        let mut rx = self.connected.clone();
-        if rx.changed().await.is_err() {
-            anyhow::bail!("MQTT event loop task exited");
+        loop {
+            if self.connected.changed().await.is_err() {
+                anyhow::bail!("MQTT event loop task exited");
+            }
+            if *self.connected.borrow_and_update() {
+                info!("MQTT client reconnected");
+                return Ok(true);
+            }
         }
-        if self.is_connected() {
-            info!("MQTT client reconnected");
-        } else {
-            anyhow::bail!("MQTT connection still not established after reconnection attempt");
-        }
-        Ok(())
     }
 
     /// Publish a message to an MQTT topic.
     pub async fn publish(&self, topic: &str, payload: &[u8], qos: QoS) -> anyhow::Result<()> {
         self.client
-            .publish(topic, qos, false, payload.to_vec())
+            .publish(topic, qos, true, payload.to_vec())
             .await?;
         Ok(())
     }

@@ -87,7 +87,7 @@ Logs are available via `journalctl -u system_monitor`.
 
 ## MQTT Topics
 
-### Discovery (published once at startup)
+### Discovery (published at startup and after each MQTT reconnect)
 
 ```
 homeassistant/sensor/<hostname>/<sensor_id>/config
@@ -109,6 +109,8 @@ Each sensor gets its own discovery payload, which Home Assistant uses to auto-cr
 | Boot Date | `homeassistant/sensor/<hostname>/boot_date` |
 
 All state topics publish a JSON payload. The `state` field (extracted via `value_template`) is the primary sensor value; additional fields are available as JSON attributes in Home Assistant.
+
+Discovery and state messages are published as retained MQTT messages, so Home Assistant can recover the latest entities and values when it reconnects. If the broker restarts, the service re-publishes discovery and fresh metrics after reconnecting.
 
 ## Architecture
 
